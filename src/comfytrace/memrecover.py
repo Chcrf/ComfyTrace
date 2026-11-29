@@ -126,27 +126,72 @@ def from_bitmap(b: DecodedBitmap) -> ImageCandidate:
                           uncertain_ranges=[list(r) for r in b.notes.get("uncertain_rows", [])])
 
 
+def _row_bins(arr: np.ndarray, bins: int = 16) -> np.ndarray:
+    """Lossless horizontal block-mean signature (H, bins, 3); by triangle inequality, its MAE <= pixel MAE."""
+    w = arr.shape[1]
+    k = min(bins, w)
+    while k > 1 and w % k:
+        k -= 1
+    return arr.reshape(arr.shape[0], k, w // k, 3).mean(axis=2)
+
+
 def _row_errors(big: np.ndarray, small: np.ndarray, factor: int,
-                ignore_rows=()) -> tuple[int, np.ndarray] | None:
-    h = big.shape[0] // factor * factor
-    down = big[:h].astype(np.float32).reshape(h // factor, factor, small.shape[1], factor, 3).mean((1, 3))
+                ignore_rows=(), *, max_row_error: float | None = None,
+                min_agree: float = 0.0,
+                big_down: np.ndarray | None = None,
+                big_row_mean: np.ndarray | None = None,
+                big_row_bins: np.ndarray | None = None,
+                small_f: np.ndarray | None = None,
+                small_row_mean: np.ndarray | None = None,
+                small_row_bins: np.ndarray | None = None) -> tuple[int, np.ndarray] | None:
+    if big_down is None:
+        h = big.shape[0] // factor * factor
+        down = big[:h].astype(np.float32).reshape(h // factor, factor, small.shape[1], factor, 3).mean((1, 3))
+    else:
+        down = big_down
+    if small_f is None:
+        small_f = small.astype(np.float32)
+    if big_row_mean is None:
+        big_row_mean = down.mean(axis=1)
+    if small_row_mean is None:
+        small_row_mean = small_f.mean(axis=1)
+    if big_row_bins is None:
+        big_row_bins = _row_bins(down)
+    if small_row_bins is None:
+        small_row_bins = _row_bins(small_f)
     best: tuple[tuple[float, float, int, int], int, np.ndarray] | None = None
     # A partial copy can sit anywhere in the other image; a short overlap of flat rows would agree by chance.
     need = max(16, int(min(small.shape[0], down.shape[0]) * MIN_OVERLAP))
     genuine = np.ones(small.shape[0], dtype=bool)
     genuine[np.asarray(ignore_rows, dtype=int)] = False
-    for dy in range(-small.shape[0] + need, down.shape[0] - need + 1):
+    max_overlap = min(int(genuine.sum()), down.shape[0])
+    shifts = sorted(range(-small.shape[0] + need, down.shape[0] - need + 1), key=abs)
+    for dy in shifts:
         lo, hi = max(0, -dy), min(small.shape[0], down.shape[0] - dy)
         mask = genuine[lo:hi]
         if mask.sum() < need:
             continue
-        err = np.abs(down[lo + dy : hi + dy] - small[lo:hi].astype(np.float32)).mean((1, 2))
+        # Stage 1 lossless lower bound: (H, 3) row-mean RGB.
+        lb1 = np.abs(big_row_mean[lo + dy : hi + dy] - small_row_mean[lo:hi]).mean(axis=1)[mask]
+        if max_row_error is not None and (lb1 <= max_row_error + 1e-3).mean() < min_agree:
+            continue
+        if best is not None and float(np.median(lb1)) > best[0][0] + 1e-3:
+            continue
+        # Stage 2 lossless lower bound: (H, <=16, 3) horizontal block-mean RGB.
+        lb2 = np.abs(big_row_bins[lo + dy : hi + dy] - small_row_bins[lo:hi]).mean((1, 2))[mask]
+        if max_row_error is not None and (lb2 <= max_row_error + 1e-3).mean() < min_agree:
+            continue
+        if best is not None and float(np.median(lb2)) > best[0][0] + 1e-3:
+            continue
+        err = np.abs(down[lo + dy : hi + dy] - small_f[lo:hi]).mean((1, 2))
         # Median first (robust to damaged rows), then mean: textures with repeated rows tie on the median.
         valid = err[mask]
         score = (float(np.median(valid)), float(valid.mean()), -len(valid), abs(dy))
         if best is None or score < best[0]:
             err[~mask] = np.nan
             best = (score, dy, np.concatenate([np.full(lo, np.nan), err, np.full(small.shape[0] - hi, np.nan)]))
+            if score[0] == 0.0 and score[1] == 0.0 and -score[2] >= max_overlap:
+                break
     return None if best is None else (best[1], best[2])
 
 
@@ -159,6 +204,23 @@ def corroborate(candidates: list[ImageCandidate]) -> None:
     disagreed: dict[int, set[int]] = {id(c): set() for c in candidates}
     agreed: dict[int, set[int]] = {id(c): set() for c in candidates}
     source_pages = {id(c): set(c.pages) for c in candidates}
+    float_cache: dict[tuple[int, int], tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+
+    def _prepared(cand: ImageCandidate, factor: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        key = (id(cand), factor)
+        cached = float_cache.get(key)
+        if cached is not None:
+            return cached
+        if factor == 1:
+            arr = cand.rgb.astype(np.float32)
+        else:
+            h = cand.rgb.shape[0] // factor * factor
+            w = cand.rgb.shape[1] // factor * factor
+            arr = cand.rgb[:h, :w].astype(np.float32).reshape(h // factor, factor, w // factor, factor, 3).mean((1, 3))
+        cached = (arr, arr.mean(axis=1), _row_bins(arr))
+        float_cache[key] = cached
+        return cached
+
     for i, a in enumerate(candidates):
         for b in candidates[i + 1 :]:
             # A fork or shared mapping can expose one physical copy under two process addresses.
@@ -168,16 +230,24 @@ def corroborate(candidates: list[ImageCandidate]) -> None:
                     and b.virtual_address is not None and a.virtual_address < b.virtual_address + len(b.raw)
                     and b.virtual_address < a.virtual_address + len(a.raw)):
                 continue
-            for big, small in ((a, b), (b, a)):
+            pairs = ((a, b),) if a.width == b.width else ((a, b), (b, a))
+            for big, small in pairs:
                 if big.width % small.width or big.width // small.width not in (1, 2):
                     continue
                 factor = big.width // small.width
-                result = _row_errors(big.rgb, small.rgb, factor)
+                limit = 0.5 if factor == 1 else 3.0
+                big_down, big_rm, big_rb = _prepared(big, factor)
+                small_f, small_rm, small_rb = _prepared(small, 1)
+                result = _row_errors(
+                    big.rgb, small.rgb, factor,
+                    max_row_error=limit * 2, min_agree=AGREE_FRACTION,
+                    big_down=big_down, big_row_mean=big_rm, big_row_bins=big_rb,
+                    small_f=small_f, small_row_mean=small_rm, small_row_bins=small_rb,
+                )
                 if result is None:
                     continue
                 dy, err = result
                 valid = err[~np.isnan(err)]
-                limit = 0.5 if factor == 1 else 3.0
                 agree = valid <= limit * 2
                 if not len(valid) or agree.mean() < AGREE_FRACTION:
                     continue
