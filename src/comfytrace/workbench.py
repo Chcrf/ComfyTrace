@@ -81,12 +81,49 @@ def _encoding_text(encoding: str | None) -> str:
     return encoding
 
 
+def _format_image_link(entry: dict[str, Any]) -> dict[str, Any] | None:
+    """Format one ``image-links.json`` match entry into a comparison badge dict."""
+    rasters = entry.get("matching_rasters") or []
+    sr = entry.get("selected_raster")
+    if isinstance(sr, dict) and not sr.get("metrics") and rasters:
+        sr = next((r for r in rasters if isinstance(r, dict) and r.get("handoff_id") == sr.get("handoff_id")
+                   and r.get("metrics")), sr)
+    elif not isinstance(sr, dict) and rasters:
+        sr = rasters[0]
+    if not isinstance(sr, dict) or not isinstance(sr.get("metrics"), dict):
+        return None
+    m = sr["metrics"]
+    handoff = sr.get("handoff_id") or "replay"
+    rows = f"{m.get('rows_agreeing')}/{m.get('rows_compared')}"
+    ident = m.get("identical_pixel_fraction")
+    ident_text = f"{round(float(ident) * 100, 2)}% identical pixels" if isinstance(ident, (int, float)) else None
+    med = m.get("median_row_error")
+    med_text = f"median err {med}" if isinstance(med, (int, float)) else None
+    psnr = m.get("psnr_db")
+    if isinstance(psnr, (int, float)):
+        psnr_text = f"PSNR {psnr} dB"
+    elif isinstance(ident, (int, float)) and float(ident) >= 1.0:
+        psnr_text = "PSNR inf (exact)"
+    else:
+        psnr_text = None
+    parts = [p for p in (f"{rows} rows", ident_text, med_text, psnr_text) if p]
+    return {"status": "MATCH", "label": f"linked to {handoff}: {', '.join(parts)}",
+            "match": True, "replay": handoff, "rows": rows}
+
+
 class _Builder:
-    def __init__(self, rep: _Report) -> None:
+    def __init__(self, rep: _Report, image_links: dict[str, Any] | None = None) -> None:
         self.rep = rep
         self.links_by_artifact: dict[str, list[dict[str, Any]]] = {}
         for link in rep.link_records.values():
             self.links_by_artifact.setdefault(link.get("artifact_id", ""), []).append(link)
+        self.image_link_metrics: dict[str, dict[str, Any]] = {}
+        if isinstance(image_links, dict):
+            for entry in image_links.get("memory_images") or []:
+                if isinstance(entry, dict) and entry.get("artifact_id"):
+                    formatted = _format_image_link(entry)
+                    if formatted is not None:
+                        self.image_link_metrics[str(entry["artifact_id"])] = formatted
 
     # ---- images ---------------------------------------------------------------------------------------------
 
@@ -278,6 +315,7 @@ class _Builder:
         for im in shown:
             im["container"] = im["id"] in own_boxes
         summaries = self.rep.replay_summaries(f)
+        linked_matches: list[tuple[str, dict[str, Any]]] = []
         for im in shown:
             for s in summaries:
                 fact = s["artifacts"].get(im["id"])
@@ -285,6 +323,18 @@ class _Builder:
                                                           and fact["status"] != "NOT_COMPARED")):
                     im["comparison"] = {"status": fact["status"], "label": fact["label"], "match": fact["match"],
                                         "replay": s["handoff_id"]}
+            link_fact = self.image_link_metrics.get(im["id"])
+            if link_fact and (im["comparison"] is None or im["comparison"]["status"] == "NOT_COMPARED"):
+                im["comparison"] = {k: link_fact[k] for k in ("status", "label", "match", "replay")}
+                if im["link"] == "UNASSOCIATED":
+                    im["link"] = "SUPPORTED (replay)"
+                linked_matches.append((im["id"], link_fact))
+        replay_view = self.replay(summaries)
+        if linked_matches and replay_view is not None and replay_view.get("comparisonStatus") == "NO_MEMORY_TARGET":
+            replay_view["summary"] = "; ".join(f"{aid}: {info['label']}" for aid, info in linked_matches)
+            replay_view["comparisonStatus"] = "LINKED_MEMORY_MATCH"
+            replay_view["match"] = True
+            replay_view["rows"] = linked_matches[0][1]["rows"]
         tier = f["tier"] if f["tier"] in _TIERS else "UT"
         label, desc = (self.rep.untiered_label(f) if tier == "UT" else (_TIER_NAME[tier], _TIER_MEANING[tier]))
         digest = self.rep.digest(f)
@@ -302,7 +352,7 @@ class _Builder:
                 "containerProvenance": [{"artifactId": c["artifact_id"], "rows": c["rows_text"],
                                          "fromFinding": c["from_finding"], "linkIds": c["link_ids"]}
                                         for c in containers if c["from_finding"] is not None],
-                "images": shown, "workflow": self.workflow(workflows), "replay": self.replay(summaries)}
+                "images": shown, "workflow": self.workflow(workflows), "replay": replay_view}
 
     # ---- workflow groups ------------------------------------------------------------------------------------
 
@@ -397,10 +447,10 @@ def _group_id(digest: str | None) -> str | None:
     return f"WG-{digest}" if digest else None
 
 
-def workbench_data(rep: _Report) -> dict[str, Any]:
+def workbench_data(rep: _Report, image_links: dict[str, Any] | None = None) -> dict[str, Any]:
     """The JSON the workbench template reads: case header, tier legend and counts, findings strongest first, and
     the workflow groups they belong to."""
-    builder = _Builder(rep)
+    builder = _Builder(rep, image_links=image_links)
     ranked = rep.ordered()  # tiered first, so the preview budget is spent on the strongest findings
     tiered = [f for f in ranked if f["tier"] in _TIERS]
     untiered = [f for f in ranked if f["tier"] not in _TIERS]
@@ -472,7 +522,7 @@ def write_workbench(case_dir: Path, manifest_path: Path | None = None, regenerat
     findings, notes = effective_findings(manifest, regenerations, manifest_sha, case_dir, sidecars.get(LINKS_NAME))
     rep = _Report(case_dir, manifest, manifest_sha, findings, regenerations, notes, sidecars.get(EVIDENCE_NAME))
     out = Path(output_html) if output_html is not None else case_dir / WORKBENCH_NAME
-    rendered = render_workbench_html(workbench_data(rep))
+    rendered = render_workbench_html(workbench_data(rep, image_links=sidecars.get(LINKS_NAME)))
     out.parent.mkdir(parents=True, exist_ok=True)
     tmp_path: Path | None = None
     try:
